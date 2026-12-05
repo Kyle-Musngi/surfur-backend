@@ -21,7 +21,11 @@ class NotificationListView(generics.ListAPIView):
     permission_classes = [permissions.IsAuthenticated]
 
     def get_queryset(self):
-        return Notification.objects.filter(user=self.request.user).order_by('-created_at')
+        queryset = Notification.objects.filter(user=self.request.user)
+        resource = self.request.query_params.get('resource')
+        if resource:
+            queryset = queryset.filter(related_resource_type=resource)
+        return queryset.order_by('-created_at', '-id')
 
 
 class MarkAllReadView(APIView):

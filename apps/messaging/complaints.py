@@ -159,6 +159,7 @@ class Submission(serializers.Serializer):
     related_pet = serializers.UUIDField(required=False)
     related_inquiry = serializers.UUIDField(required=False)
     message_ids = serializers.ListField(child=serializers.UUIDField(), max_length=10, required=False)
+    reported_message_id = serializers.UUIDField(required=False)
 
     def validate_accuracy_confirmed(self, value):
         if not value:
@@ -236,6 +237,18 @@ def submit(request, conversation_id=None):
     if inquiry and pet and inquiry.pet_id != pet.pk:
         raise serializers.ValidationError('The animal does not match the application.')
     ids = set(values.get('message_ids', []))
+    reported_message_id = values.get('reported_message_id')
+    if reported_message_id:
+        if not conv:
+            raise serializers.ValidationError('Reporting a message requires an authorized conversation.')
+        reported_message = get_object_or_404(conv.messages, pk=reported_message_id)
+        if reported_message.sender_id == request.user.pk or (
+            request.user.role == 'shelter_admin' and reported_message.sender.role == 'shelter_admin'
+        ):
+            raise serializers.ValidationError('You may only report received messages from the other participant.')
+        ids.add(reported_message_id)
+        if len(ids) > 10:
+            raise serializers.ValidationError('Select at most ten messages including the reported message.')
     if ids and not conv:
         raise serializers.ValidationError('Selected messages require an authorized conversation.')
     messages = list(conv.messages.filter(pk__in=ids).select_related('sender').prefetch_related('attachments')) if ids else []
@@ -311,7 +324,10 @@ class ComplaintList(APIView):
                 qs = qs.filter(**{lookup: serializers.DateField().run_validation(request.query_params[key])})
         search = request.query_params.get('search', '').strip()[:200]
         if search:
-            qs = qs.filter(Q(reference__icontains=search) | Q(shelter__name__icontains=search))
+            search_filter = Q(reference__icontains=search) | Q(shelter__name__icontains=search)
+            if is_admin(request.user):
+                search_filter |= Q(reported_user__full_name__icontains=search)
+            qs = qs.filter(search_filter)
         ordering = request.query_params.get('ordering', '-created_at')
         if ordering not in ('created_at', '-created_at', 'updated_at', '-updated_at', 'priority', 'status'):
             ordering = '-created_at'
@@ -337,7 +353,8 @@ class ComplaintStats(APIView):
         active = qs.exclude(status__in=['resolved', 'dismissed', 'withdrawn'])
         return Response({'total': qs.count(), **{s: counts.get(s, 0) for s, _ in ConversationReport.STATUSES},
             'pending': active.count(), 'high_priority': qs.filter(priority__in=['high', 'urgent']).count(),
-            'shelters_with_active_investigations': active.filter(target='shelter').values('shelter').distinct().count()})
+            'shelters_with_active_investigations': qs.filter(target='shelter', shelter__isnull=False,
+                status__in=['under_investigation', 'awaiting_information']).values('shelter').distinct().count()})
 
 
 class ComplaintDetail(APIView):

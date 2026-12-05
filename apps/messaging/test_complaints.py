@@ -181,6 +181,9 @@ class ComplaintTests(APITestCase):
         report=self.submit();self.assertEqual(self.client.get(BASE+'stats/').status_code,403)
         self.client.force_authenticate(self.admin);stats=self.client.get(BASE+'stats/').data
         self.assertEqual(stats['submitted'],1);self.assertEqual(stats['pending'],1)
+        self.assertEqual(stats['shelters_with_active_investigations'], 0)
+        self.action(report, 'status', status='under_investigation')
+        self.assertEqual(self.client.get(BASE+'stats/').data['shelters_with_active_investigations'], 1)
         self.action(report,'status',status='dismissed');self.assertEqual(self.client.get(BASE+'stats/').data['pending'],0)
 
     def test_action_idempotency_and_transaction_rollback(self):
@@ -203,3 +206,48 @@ class ComplaintTests(APITestCase):
         with patch.dict('os.environ', {'DEMO_ADOPTER_PASSWORD': 'temporary-test-only-value'}):
             provision_demo_accounts_from_env()
         self.adopter.refresh_from_db();self.assertFalse(self.adopter.is_active)
+
+    def test_received_message_reporting_rejects_self_and_unrelated_but_preserves_context(self):
+        own = Message.objects.create(conversation=self.conv, sender=self.adopter, content='Own contextual evidence')
+        url = f'/api/v1/messaging/user-conversations/{self.conv.pk}/report/'
+        self.assertEqual(self.client.post(url, self.body(reported_message_id=str(own.pk)), format='json').status_code, 400)
+        self.assertEqual(self.client.post(url, self.body(reported_message_id=str(self.secret.pk)), format='json').status_code, 404)
+        self.assertEqual(ConversationReport.objects.count(), 0)
+        response = self.client.post(url, self.body(reported_message_id=str(self.message.pk), message_ids=[str(own.pk)]), format='json')
+        self.assertEqual(response.status_code, 201, response.data)
+        report = ConversationReport.objects.get(pk=response.data['id'])
+        self.assertEqual(report.evidence.count(), 2)
+        self.client.force_authenticate(self.staff)
+        self.assertEqual(self.client.post(url, self.body(reported_message_id=str(self.message.pk)), format='json').status_code, 400)
+        self.assertEqual(self.client.post(url, self.body(reported_message_id=str(own.pk)), format='json').status_code, 201)
+
+    def test_admin_alert_resource_filter_preserves_history_and_ownership(self):
+        shelter_report = self.submit()
+        self.client.force_authenticate(self.staff)
+        user_report = self.submit(conversation_id=str(self.conv.pk))
+        self.client.force_authenticate(self.admin)
+        shelter_alerts = self.client.get('/api/v1/notifications/?resource=complaint')
+        user_alerts = self.client.get('/api/v1/notifications/?resource=user_complaint')
+        self.assertEqual(shelter_alerts.status_code, 200)
+        self.assertEqual({n['related_resource_id'] for n in shelter_alerts.data['results']}, {str(shelter_report.pk)})
+        self.assertEqual({n['related_resource_id'] for n in user_alerts.data['results']}, {str(user_report.pk)})
+        self.client.force_authenticate(self.other)
+        self.assertEqual(self.client.get('/api/v1/notifications/?resource=complaint').data['count'], 0)
+        self.assertTrue(Notification.objects.filter(related_resource_id=shelter_report.pk).exists())
+
+    def test_status_lifecycle_persistence_reporter_visibility_statistics_and_audit(self):
+        report = self.submit()
+        self.client.force_authenticate(self.admin)
+        for next_status in ['pending_review', 'under_investigation', 'awaiting_information', 'resolved']:
+            response = self.action(report, 'status', status=next_status, confirmed=True)
+            self.assertEqual(response.status_code, 200, response.data)
+            report.refresh_from_db()
+            self.assertEqual(report.status, next_status)
+            self.assertEqual(self.client.get(f'{BASE}{report.pk}/').data['status'], next_status)
+            self.assertEqual(self.client.get(BASE+'stats/?target=shelter').data[next_status], 1)
+            self.client.force_authenticate(self.adopter)
+            self.assertEqual(self.client.get(f'{BASE}{report.pk}/').data['status'], next_status)
+            self.client.force_authenticate(self.admin)
+        self.assertEqual(report.events.filter(action='investigation_status_changed').count(), 4)
+        self.assertEqual(AuditLog.objects.filter(action='investigation_status_changed').count(), 4)
+        self.assertEqual(self.action(report, 'status', status='withdrawn', confirmed=True).status_code, 400)
