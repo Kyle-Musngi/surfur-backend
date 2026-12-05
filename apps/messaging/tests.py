@@ -299,3 +299,240 @@ class MessagingSystemTests(APITestCase):
         response = self.client.get(url, {'since': last['created_at']}).data
         self.assertEqual(response['results'], [])
         self.assertIsNotNone(response['recipient_read_at'])
+
+
+from django.test import override_settings
+from rest_framework.test import APIClient
+
+
+class UserToShelterMessagingTests(APITestCase):
+    def setUp(self):
+        self.temp_media = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp_media.cleanup)
+        self.settings_override = override_settings(MEDIA_ROOT=self.temp_media.name)
+        self.settings_override.enable()
+        self.addCleanup(self.settings_override.disable)
+
+        self.city = CebuLocation.objects.create(name='Cebu City', location_type='city', province='Cebu')
+        self.platform_admin = User.objects.create_user(
+            email='u2s_admin@surfur.test',
+            password='Password123!',
+            full_name='Platform Admin',
+            role='platform_admin',
+            is_staff=True,
+        )
+        self.s1_admin = User.objects.create_user(
+            email='u2s_s1@surfur.test',
+            password='Password123!',
+            full_name='Shelter 1 Owner',
+            role='shelter_admin',
+        )
+        self.s2_admin = User.objects.create_user(
+            email='u2s_s2@surfur.test',
+            password='Password123!',
+            full_name='Shelter 2 Owner',
+            role='shelter_admin',
+        )
+        self.adopter1 = User.objects.create_user(
+            email='u2s_adopter1@surfur.test',
+            password='Password123!',
+            full_name='Adopter One',
+            role='adopter',
+        )
+        self.adopter2 = User.objects.create_user(
+            email='u2s_adopter2@surfur.test',
+            password='Password123!',
+            full_name='Adopter Two',
+            role='adopter',
+        )
+        self.shelter1 = Shelter.objects.create(
+            name='Active Shelter 1',
+            slug='active-shelter-1',
+            city=self.city,
+            latitude='10.3157',
+            longitude='123.8854',
+            is_active=True,
+            is_public=True,
+            verification_status='verified',
+            owner=self.s1_admin,
+        )
+        self.shelter1.administrators.add(self.s1_admin)
+        self.shelter2 = Shelter.objects.create(
+            name='Active Shelter 2',
+            slug='active-shelter-2',
+            city=self.city,
+            latitude='10.3200',
+            longitude='123.8900',
+            is_active=True,
+            is_public=True,
+            verification_status='verified',
+            owner=self.s2_admin,
+        )
+        self.shelter2.administrators.add(self.s2_admin)
+        self.suspended_shelter = Shelter.objects.create(
+            name='Suspended Shelter',
+            slug='suspended-shelter',
+            city=self.city,
+            latitude='10.3300',
+            longitude='123.9000',
+            is_active=True,
+            is_public=True,
+            verification_status='suspended',
+        )
+        self.pet1 = Pet.objects.create(name='Bantay', shelter=self.shelter1, species='dog', is_published=True)
+        self.pet1b = Pet.objects.create(name='Muning', shelter=self.shelter1, species='cat', is_published=True)
+        self.client = APIClient()
+
+    def test_full_user_to_shelter_flow_isolation_and_security(self):
+        # Anonymous blocked
+        self.assertEqual(self.client.get('/api/v1/messaging/user-conversations/').status_code, 401)
+
+        # Adopter 1 cannot start conversation with suspended shelter
+        self.client.force_authenticate(user=self.adopter1)
+        suspended_resp = self.client.post(
+            '/api/v1/messaging/user-conversations/',
+            {'shelter_id': str(self.suspended_shelter.id)},
+            format='json',
+        )
+        self.assertEqual(suspended_resp.status_code, 400)
+
+        # Adopter 1 opens conversation with Shelter 1
+        c1 = self.client.post(
+            '/api/v1/messaging/user-conversations/',
+            {'shelter_id': str(self.shelter1.id)},
+            format='json',
+        )
+        self.assertEqual(c1.status_code, 201)
+        conv1_id = c1.data['id']
+
+        # Sending message with pet1 reference and image attachment
+        msg1 = self.client.post(
+            f'/api/v1/messaging/user-conversations/{conv1_id}/messages/',
+            {
+                'content': 'Is Bantay still available?',
+                'related_pet': str(self.pet1.id),
+                'attachments': [make_test_png()],
+            },
+            format='multipart',
+        )
+        self.assertEqual(msg1.status_code, 201, msg1.data)
+        self.assertEqual(msg1.data['related_pet_detail']['name'], 'Bantay')
+        att_id = msg1.data['attachments'][0]['id']
+
+        # Same shelter, second pet -> reuses same conversation
+        c1_again = self.client.post(
+            '/api/v1/messaging/user-conversations/',
+            {'shelter_id': str(self.shelter1.id)},
+            format='json',
+        )
+        self.assertEqual(c1_again.status_code, 200)
+        self.assertEqual(c1_again.data['id'], conv1_id)
+
+        # Different shelter -> separate conversation
+        c2 = self.client.post(
+            '/api/v1/messaging/user-conversations/',
+            {'shelter_id': str(self.shelter2.id)},
+            format='json',
+        )
+        self.assertEqual(c2.status_code, 201)
+        self.assertNotEqual(c2.data['id'], conv1_id)
+
+        # Platform Admin is blocked from private user-to-shelter conversations & attachments
+        self.client.force_authenticate(user=self.platform_admin)
+        self.assertEqual(self.client.get('/api/v1/messaging/user-conversations/').status_code, 403)
+        self.assertEqual(self.client.get(f'/api/v1/messaging/attachments/{att_id}/').status_code, 403)
+        # Fix 21 admin-to-shelter conversations remain independent and accessible
+        self.assertEqual(self.client.get('/api/v1/messaging/conversations/').status_code, 200)
+
+        # Adopter 2 cannot access Adopter 1's conversation or attachments
+        self.client.force_authenticate(user=self.adopter2)
+        self.assertEqual(self.client.get(f'/api/v1/messaging/user-conversations/{conv1_id}/').status_code, 404)
+        self.assertEqual(self.client.get(f'/api/v1/messaging/attachments/{att_id}/').status_code, 404)
+
+        # Shelter 2 Admin cannot access Shelter 1's user conversation
+        self.client.force_authenticate(user=self.s2_admin)
+        self.assertEqual(self.client.get(f'/api/v1/messaging/user-conversations/{conv1_id}/').status_code, 404)
+        self.assertEqual(self.client.get(f'/api/v1/messaging/attachments/{att_id}/').status_code, 404)
+        # Shelter 2 Admin cannot initiate unsolicited chat with Adopter 1 (no inquiry)
+        unsolicited = self.client.post(
+            '/api/v1/messaging/user-conversations/',
+            {'user_id': str(self.adopter1.id)},
+            format='json',
+        )
+        self.assertEqual(unsolicited.status_code, 403)
+
+        # Shelter 1 Admin sees unread count = 1, can download attachment, mark read, and reply
+        self.client.force_authenticate(user=self.s1_admin)
+        self.assertEqual(self.client.get('/api/v1/messaging/user-unread-count/').data['unread_count'], 1)
+        att_resp = self.client.get(f'/api/v1/messaging/attachments/{att_id}/')
+        self.assertEqual(att_resp.status_code, 200)
+        att_resp.close()
+
+        self.client.post(
+            f'/api/v1/messaging/user-conversations/{conv1_id}/mark-read/',
+            {'last_read_message': msg1.data['id']},
+            format='json',
+        )
+        self.assertEqual(self.client.get('/api/v1/messaging/user-unread-count/').data['unread_count'], 0)
+
+        reply = self.client.post(
+            f'/api/v1/messaging/user-conversations/{conv1_id}/messages/',
+            {'content': 'Yes, Bantay is available!', 'related_pet': str(self.pet1b.id)},
+            format='json',
+        )
+        self.assertEqual(reply.status_code, 201)
+
+        # Adopter 1 sees reply, unread count = 1, notification, and read receipt on msg1
+        self.client.force_authenticate(user=self.adopter1)
+        self.assertEqual(self.client.get('/api/v1/messaging/user-unread-count/').data['unread_count'], 1)
+        self.assertTrue(
+            Notification.objects.filter(
+                user=self.adopter1,
+                related_resource_type='user_conversation',
+                related_resource_id=conv1_id,
+            ).exists()
+        )
+        thread = self.client.get(f'/api/v1/messaging/user-conversations/{conv1_id}/messages/').data
+        self.assertTrue(thread['results'][0]['is_read'])
+
+        # Archive by Adopter 1 hides from Adopter 1's active list, preserves for Shelter 1 Admin
+        self.client.post(f'/api/v1/messaging/user-conversations/{conv1_id}/archive/', {'archived': True}, format='json')
+        adopter_list = self.client.get('/api/v1/messaging/user-conversations/').data['results']
+        self.assertFalse(any(c['id'] == conv1_id for c in adopter_list))
+        self.client.force_authenticate(user=self.s1_admin)
+        shelter_list = self.client.get('/api/v1/messaging/user-conversations/').data['results']
+        self.assertTrue(any(c['id'] == conv1_id for c in shelter_list))
+
+        # Report conversation
+        report_resp = self.client.post(
+            f'/api/v1/messaging/user-conversations/{conv1_id}/report/',
+            {'reason': 'Spam', 'details': 'Test report'},
+            format='json',
+        )
+        self.assertEqual(report_resp.status_code, 201)
+
+    def test_adoption_inquiry_reference_and_status_unchanged(self):
+        from apps.adoptions.models import AdoptionInquiry
+        inq = AdoptionInquiry.objects.create(
+            applicant=self.adopter1,
+            pet=self.pet1,
+            shelter=self.shelter1,
+            applicant_name='Adopter One',
+            applicant_email='u2s_adopter1@surfur.test',
+            reason_for_adopting='Loving home',
+        )
+        self.client.force_authenticate(user=self.adopter1)
+        conv_id = self.client.post(
+            '/api/v1/messaging/user-conversations/',
+            {'shelter_id': str(self.shelter1.id)},
+            format='json',
+        ).data['id']
+        resp = self.client.post(
+            f'/api/v1/messaging/user-conversations/{conv_id}/messages/',
+            {'content': 'Checking on my application', 'related_inquiry': str(inq.id)},
+            format='json',
+        )
+        self.assertEqual(resp.status_code, 201)
+        self.assertEqual(resp.data['related_inquiry_detail']['reference_number'], inq.reference_number)
+        inq.refresh_from_db()
+        self.assertEqual(inq.status, AdoptionInquiry.Status.SUBMITTED)

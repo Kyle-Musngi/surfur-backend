@@ -4,7 +4,7 @@ from pypdf.generic import IndirectObject, DictionaryObject, ArrayObject
 from rest_framework import serializers
 from apps.core.validators import resolve_media_url
 from apps.core.images import IMAGE_EXTENSIONS, normalize_image
-from .models import Conversation, Message, MessageAttachment, MessageReadState, unread_after
+from .models import Conversation, ConversationReport, Message, MessageAttachment, MessageReadState, unread_after
 
 MAX_ATTACHMENTS_PER_MESSAGE = 5
 MAX_IMAGE_BYTES = 5 * 1024 * 1024
@@ -102,6 +102,8 @@ class MessageSerializer(serializers.ModelSerializer):
     sender_role = serializers.CharField(source='sender.role', read_only=True)
     attachments = MessageAttachmentSerializer(many=True, read_only=True)
     related_pet_name = serializers.CharField(source='related_pet.name', read_only=True, default=None)
+    related_pet_detail = serializers.SerializerMethodField()
+    related_inquiry_detail = serializers.SerializerMethodField()
     is_read = serializers.SerializerMethodField()
 
     class Meta:
@@ -109,23 +111,90 @@ class MessageSerializer(serializers.ModelSerializer):
         fields = (
             'id', 'conversation', 'sender', 'sender_name', 'sender_role',
             'content', 'request_type', 'related_pet', 'related_pet_name',
+            'related_pet_detail', 'related_inquiry', 'related_inquiry_detail',
             'request_metadata', 'client_id', 'attachments', 'is_read', 'created_at',
         )
         read_only_fields = ('id', 'conversation', 'sender', 'created_at')
+
+    def get_related_pet_detail(self, obj):
+        pet = obj.related_pet
+        if not pet:
+            return None
+        request = self.context.get('request')
+        user = getattr(request, 'user', None)
+        is_shelter_staff = bool(
+            user
+            and user.is_authenticated
+            and getattr(user, 'role', None) == 'shelter_admin'
+        )
+        if (not pet.is_published or pet.is_archived) and not is_shelter_staff:
+            return {
+                'id': str(pet.id),
+                'name': pet.name,
+                'adoption_status': 'archived' if pet.is_archived else pet.adoption_status,
+                'is_published': False,
+                'is_archived': pet.is_archived,
+                'unavailable': True,
+                'primary_image': None,
+            }
+        img = pet.images.filter(is_primary=True).first() or pet.images.first()
+        primary_url = resolve_media_url(request, img.image_file, img.image_url) if img else None
+        return {
+            'id': str(pet.id),
+            'name': pet.name,
+            'species': pet.species,
+            'breed': pet.breed,
+            'age_category': pet.age_category,
+            'adoption_status': pet.adoption_status,
+            'is_published': pet.is_published,
+            'is_archived': pet.is_archived,
+            'unavailable': pet.is_archived or not pet.is_published,
+            'primary_image': primary_url,
+        }
+
+    def get_related_inquiry_detail(self, obj):
+        inq = obj.related_inquiry
+        if not inq:
+            return None
+        conv = obj.conversation
+        if conv.conversation_type == Conversation.ConversationType.USER_SHELTER:
+            if inq.shelter_id != conv.shelter_id or inq.applicant_id != conv.participant_user_id:
+                return None
+        return {
+            'id': str(inq.id),
+            'reference_number': inq.reference_number,
+            'status': inq.status,
+            'pet_id': str(inq.pet_id),
+            'pet_name': inq.pet.name if inq.pet else None,
+            'created_at': inq.created_at,
+        }
 
     def get_is_read(self, obj):
         read_states = self.context.get('recipient_read_states')
         if read_states is None:
             return False
         sender_role = getattr(obj.sender, 'role', None)
+        is_user_conv = obj.conversation.conversation_type == Conversation.ConversationType.USER_SHELTER
         for rs in read_states:
             if rs.user_id == obj.sender_id:
                 continue
-            if sender_role == 'shelter_admin' and getattr(rs.user, 'role', None) == 'platform_admin':
-                if rs.last_read_at > obj.created_at or (rs.last_read_at == obj.created_at and rs.last_read_message_id and rs.last_read_message_id >= obj.id):
-                    return True
-            elif sender_role == 'platform_admin' and getattr(rs.user, 'role', None) == 'shelter_admin':
-                if rs.last_read_at > obj.created_at or (rs.last_read_at == obj.created_at and rs.last_read_message_id and rs.last_read_message_id >= obj.id):
+            reader_role = getattr(rs.user, 'role', None)
+            if is_user_conv:
+                valid_pair = (
+                    (sender_role != 'shelter_admin' and reader_role == 'shelter_admin')
+                    or (sender_role == 'shelter_admin' and rs.user_id == obj.conversation.participant_user_id)
+                )
+            else:
+                valid_pair = (
+                    (sender_role == 'shelter_admin' and reader_role == 'platform_admin')
+                    or (sender_role == 'platform_admin' and reader_role == 'shelter_admin')
+                )
+            if valid_pair:
+                if rs.last_read_at > obj.created_at or (
+                    rs.last_read_at == obj.created_at
+                    and rs.last_read_message_id
+                    and rs.last_read_message_id >= obj.id
+                ):
                     return True
         return False
 
@@ -192,3 +261,92 @@ class ConversationSerializer(serializers.ModelSerializer):
         if rs:
             qs = qs.filter(unread_after(rs))
         return qs.count()
+
+
+class UserConversationSerializer(serializers.ModelSerializer):
+    shelter_id = serializers.UUIDField(source='shelter.id', read_only=True)
+    shelter_name = serializers.CharField(source='shelter.name', read_only=True)
+    shelter_slug = serializers.CharField(source='shelter.slug', read_only=True)
+    shelter_logo = serializers.SerializerMethodField()
+    shelter_is_active = serializers.SerializerMethodField()
+    participant_user_id = serializers.UUIDField(source='participant_user.id', read_only=True)
+    participant_name = serializers.CharField(source='participant_user.full_name', read_only=True)
+    is_archived = serializers.SerializerMethodField()
+    last_message = serializers.SerializerMethodField()
+    unread_count = serializers.SerializerMethodField()
+    active_inquiries = serializers.SerializerMethodField()
+
+    class Meta:
+        model = Conversation
+        fields = (
+            'id', 'conversation_type', 'shelter_id', 'shelter_name', 'shelter_slug',
+            'shelter_logo', 'shelter_is_active', 'participant_user_id', 'participant_name',
+            'is_archived', 'last_message', 'unread_count', 'active_inquiries',
+            'created_at', 'last_activity_at',
+        )
+
+    def get_shelter_logo(self, obj):
+        request = self.context.get('request')
+        return resolve_media_url(request, None, obj.shelter.profile_image)
+
+    def get_shelter_is_active(self, obj):
+        s = obj.shelter
+        return bool(s.is_active and not s.is_archived and s.is_public and s.verification_status != 'suspended')
+
+    def get_is_archived(self, obj):
+        request = self.context.get('request')
+        user = getattr(request, 'user', None)
+        if user and getattr(user, 'role', None) == 'shelter_admin':
+            return obj.is_archived_by_shelter
+        return obj.is_archived_by_user
+
+    def get_last_message(self, obj):
+        msg = obj.messages.order_by('-created_at', '-id').first()
+        if not msg:
+            return None
+        preview = (msg.content or '').strip()
+        if not preview and msg.attachments.exists():
+            preview = '[Attachment]'
+        return {
+            'id': str(msg.id),
+            'content': preview[:140],
+            'request_type': msg.request_type,
+            'sender_role': msg.sender.role,
+            'sender_name': msg.sender.full_name,
+            'created_at': msg.created_at,
+        }
+
+    def get_unread_count(self, obj):
+        request = self.context.get('request')
+        user = getattr(request, 'user', None)
+        if not user or not user.is_authenticated:
+            return 0
+        rs = MessageReadState.objects.filter(conversation=obj, user=user).first()
+        qs = obj.messages.exclude(sender=user)
+        if user.role == 'shelter_admin':
+            qs = qs.filter(sender_id=obj.participant_user_id)
+        else:
+            qs = qs.filter(sender__role='shelter_admin')
+        if rs:
+            qs = qs.filter(unread_after(rs))
+        return qs.count()
+
+    def get_active_inquiries(self, obj):
+        if not obj.participant_user_id:
+            return []
+        from apps.adoptions.models import AdoptionInquiry
+        inquiries = AdoptionInquiry.objects.filter(
+            shelter=obj.shelter,
+            applicant_id=obj.participant_user_id,
+        ).select_related('pet').order_by('-created_at')[:5]
+        return [
+            {
+                'id': str(inq.id),
+                'reference_number': inq.reference_number,
+                'status': inq.status,
+                'pet_id': str(inq.pet_id),
+                'pet_name': inq.pet.name if inq.pet else None,
+                'created_at': inq.created_at,
+            }
+            for inq in inquiries
+        ]

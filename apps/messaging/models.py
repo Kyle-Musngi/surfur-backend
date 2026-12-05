@@ -31,20 +31,53 @@ def messaging_attachment_path(instance, filename):
 
 
 class Conversation(models.Model):
+    class ConversationType(models.TextChoices):
+        ADMIN_SHELTER = 'admin_shelter', 'Administrator to Shelter'
+        USER_SHELTER = 'user_shelter', 'User to Shelter'
+
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
-    shelter = models.OneToOneField(
+    conversation_type = models.CharField(
+        max_length=24,
+        choices=ConversationType.choices,
+        default=ConversationType.ADMIN_SHELTER,
+        db_index=True,
+    )
+    shelter = models.ForeignKey(
         Shelter,
         on_delete=models.CASCADE,
-        related_name='conversation',
+        related_name='conversations',
     )
+    participant_user = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.CASCADE,
+        null=True,
+        blank=True,
+        related_name='shelter_conversations',
+    )
+    is_archived_by_shelter = models.BooleanField(default=False)
+    is_archived_by_user = models.BooleanField(default=False)
     created_at = models.DateTimeField(auto_now_add=True)
     last_activity_at = models.DateTimeField(default=timezone.now, db_index=True)
 
     class Meta:
         db_table = 'messaging_conversations'
         ordering = ['-last_activity_at']
+        constraints = [
+            models.UniqueConstraint(
+                fields=['shelter'],
+                condition=models.Q(conversation_type='admin_shelter'),
+                name='messaging_unique_admin_shelter_conv',
+            ),
+            models.UniqueConstraint(
+                fields=['shelter', 'participant_user'],
+                condition=models.Q(conversation_type='user_shelter', participant_user__isnull=False),
+                name='messaging_unique_user_shelter_conv',
+            ),
+        ]
 
     def __str__(self):
+        if self.conversation_type == self.ConversationType.USER_SHELTER and self.participant_user_id:
+            return f"UserConversation({self.participant_user_id} -> {self.shelter.name})"
         return f"Conversation({self.shelter.name})"
 
 
@@ -76,6 +109,13 @@ class Message(models.Model):
     )
     related_pet = models.ForeignKey(
         Pet,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='messaging_references',
+    )
+    related_inquiry = models.ForeignKey(
+        'adoptions.AdoptionInquiry',
         on_delete=models.SET_NULL,
         null=True,
         blank=True,
@@ -150,3 +190,24 @@ class MessageReadState(models.Model):
     class Meta:
         db_table = 'messaging_read_states'
         unique_together = ('conversation', 'user')
+
+
+class ConversationReport(models.Model):
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    conversation = models.ForeignKey(
+        Conversation,
+        on_delete=models.CASCADE,
+        related_name='reports',
+    )
+    reporter = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.CASCADE,
+        related_name='reported_conversations',
+    )
+    reason = models.CharField(max_length=120)
+    details = models.TextField(blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        db_table = 'messaging_conversation_reports'
+        ordering = ['-created_at']
