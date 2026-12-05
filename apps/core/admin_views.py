@@ -413,6 +413,11 @@ class AdminShelterActionView(APIView):
         action = request.data.get('action', '').strip()
         reason = request.data.get('reason', '').strip()
 
+        if action in ('suspend', 'reactivate'):
+            from .moderation import moderate_shelter
+            moderate_shelter(request, shelter, action, reason)
+            return Response(AdminShelterSerializer(shelter).data)
+
         if action == 'verify':
             shelter.verification_status = Shelter.VerificationStatus.VERIFIED
         elif action == 'unverify':

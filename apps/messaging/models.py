@@ -193,11 +193,7 @@ class MessageReadState(models.Model):
 
 
 class ConversationReport(models.Model):
-    """Fix 24 chat reports, retaining dormant Fix 25 columns for data compatibility.
-
-    Applied migrations 0005-0008 and their stored records must not be reversed.
-    The extra columns and archive models below expose no complaint workflow/API.
-    """
+    """The original Fix 24 report, extended in place into the complaint workflow."""
     STATUSES = [(v, v.replace('_', ' ').title()) for v in (
         'submitted', 'pending_review', 'under_investigation', 'awaiting_information',
         'resolved', 'dismissed', 'withdrawn')]
@@ -232,8 +228,13 @@ class ConversationReport(models.Model):
         ordering = ['-created_at']
         constraints = [models.UniqueConstraint(fields=['reporter', 'client_id'], name='complaint_client_submission')]
 
+    def save(self, *args, **kwargs):
+        if not self.reference:
+            self.reference = 'SR-' + self.id.hex.upper()
+        super().save(*args, **kwargs)
+
+
 class ComplaintEvent(models.Model):
-    """Inactive historical storage; retained to preserve existing private data."""
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     report = models.ForeignKey(ConversationReport, on_delete=models.PROTECT, related_name='events')
     actor = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True)
@@ -255,7 +256,6 @@ def complaint_evidence_path(instance, filename):
 
 
 class ComplaintEvidence(models.Model):
-    """Inactive private evidence storage; no download or management routes remain."""
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     report = models.ForeignKey(ConversationReport, on_delete=models.PROTECT, related_name='evidence')
     event = models.ForeignKey(ComplaintEvent, on_delete=models.PROTECT, null=True, blank=True, related_name='evidence')
@@ -271,7 +271,6 @@ class ComplaintEvidence(models.Model):
 
 
 class ConversationBlock(models.Model):
-    """Inactive historical storage; these rows no longer affect messaging."""
     conversation = models.ForeignKey(Conversation, on_delete=models.CASCADE, related_name='blocks')
     side = models.CharField(max_length=12, choices=[('adopter', 'Adopter'), ('shelter', 'Shelter')])
     initiated_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True)
