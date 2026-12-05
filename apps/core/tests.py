@@ -189,7 +189,7 @@ class RoleBasedSecurityTests(TestCase):
         # Reactivate restores visibility
         self.client.post(
             f'/api/v1/admin-panel/shelters/{self.shelter_a.id}/action/',
-            {'action': 'reactivate', 'reason': 'Inspection complete; demonstration shelter cleared'},
+            {'action': 'reactivate'},
             format='json',
         )
         shelters_after = anon.get('/api/v1/shelters/').data['results']

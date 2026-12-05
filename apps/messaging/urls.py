@@ -1,12 +1,7 @@
 from django.urls import path
-from . import views, complaints
+from . import views
 
 urlpatterns = [
-    path('complaints/', complaints.ComplaintList.as_view()),
-    path('complaints/stats/', complaints.ComplaintStats.as_view()),
-    path('complaints/evidence/<uuid:pk>/', complaints.EvidenceDownload.as_view()),
-    path('complaints/<uuid:pk>/', complaints.ComplaintDetail.as_view()),
-    path('user-conversations/<uuid:pk>/block/', complaints.BlockConversation.as_view()),
     path('conversations/', views.ConversationListCreateView.as_view(), name='messaging_conversations'),
     path('conversations/<uuid:pk>/', views.ConversationDetailView.as_view(), name='messaging_conversation_detail'),
     path('conversations/<uuid:pk>/messages/', views.ConversationMessagesView.as_view(), name='messaging_messages'),

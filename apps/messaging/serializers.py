@@ -264,8 +264,6 @@ class ConversationSerializer(serializers.ModelSerializer):
 
 
 class UserConversationSerializer(serializers.ModelSerializer):
-    blocked = serializers.SerializerMethodField()
-    blocked_by_me = serializers.SerializerMethodField()
     shelter_id = serializers.UUIDField(source='shelter.id', read_only=True)
     shelter_name = serializers.CharField(source='shelter.name', read_only=True)
     shelter_slug = serializers.CharField(source='shelter.slug', read_only=True)
@@ -281,18 +279,11 @@ class UserConversationSerializer(serializers.ModelSerializer):
     class Meta:
         model = Conversation
         fields = (
-            'blocked', 'blocked_by_me', 'id', 'conversation_type', 'shelter_id', 'shelter_name', 'shelter_slug',
+            'id', 'conversation_type', 'shelter_id', 'shelter_name', 'shelter_slug',
             'shelter_logo', 'shelter_is_active', 'participant_user_id', 'participant_name',
             'is_archived', 'last_message', 'unread_count', 'active_inquiries',
             'created_at', 'last_activity_at',
         )
-
-    def get_blocked(self, obj):
-        return obj.blocks.exists()
-
-    def get_blocked_by_me(self, obj):
-        side = 'shelter' if self.context['request'].user.role == 'shelter_admin' else 'adopter'
-        return obj.blocks.filter(side=side).exists()
 
     def get_shelter_logo(self, obj):
         request = self.context.get('request')

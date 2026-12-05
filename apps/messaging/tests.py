@@ -506,7 +506,7 @@ class UserToShelterMessagingTests(APITestCase):
         # Report conversation
         report_resp = self.client.post(
             f'/api/v1/messaging/user-conversations/{conv1_id}/report/',
-            {'reason': 'Spam', 'details': 'Test report', 'accuracy_confirmed': True, 'client_id': 'bd5f909a-d21b-4bde-9443-779f4441d100'},
+            {'reason': 'Spam', 'details': 'Test report'},
             format='json',
         )
         self.assertEqual(report_resp.status_code, 201)
@@ -536,3 +536,36 @@ class UserToShelterMessagingTests(APITestCase):
         self.assertEqual(resp.data['related_inquiry_detail']['reference_number'], inq.reference_number)
         inq.refresh_from_db()
         self.assertEqual(inq.status, AdoptionInquiry.Status.SUBMITTED)
+
+    def test_fix25_rollback_preserves_archive_and_original_reporting(self):
+        from .models import Conversation, ConversationReport, ConversationBlock, ComplaintEvent, ComplaintEvidence
+        conv = Conversation.objects.create(
+            conversation_type='user_shelter', shelter=self.shelter1, participant_user=self.adopter1)
+        archived = ConversationReport.objects.create(
+            reporter=self.adopter1, reason='Historical demonstration', details='Keep private')
+        event = ComplaintEvent.objects.create(report=archived, action='note', visibility='admin', text='Private history')
+        evidence = ComplaintEvidence.objects.create(report=archived, event=event, message_snapshot={'content': 'Preserved'})
+        block = ConversationBlock.objects.create(conversation=conv, side='adopter', initiated_by=self.adopter1)
+        self.client.force_authenticate(user=self.adopter1)
+        for path in [
+            '/api/v1/messaging/complaints/', '/api/v1/messaging/complaints/stats/',
+            f'/api/v1/messaging/complaints/{archived.pk}/',
+            f'/api/v1/messaging/complaints/evidence/{evidence.pk}/',
+            f'/api/v1/messaging/user-conversations/{conv.pk}/block/',
+        ]:
+            self.assertEqual(self.client.get(path).status_code, 404)
+            self.assertEqual(self.client.post(path, {}, format='json').status_code, 404)
+        sent = self.client.post(f'/api/v1/messaging/user-conversations/{conv.pk}/messages/',
+                                {'content': 'Fix 24 messaging remains available'}, format='json')
+        self.assertEqual(sent.status_code, 201)
+        response = self.client.post(f'/api/v1/messaging/user-conversations/{conv.pk}/report/',
+                                    {'reason': 'Spam', 'details': 'Original chat report'}, format='json')
+        self.assertEqual(response.status_code, 201)
+        self.assertEqual(response.data['status'], 'reported')
+        report = ConversationReport.objects.get(pk=response.data['report_id'])
+        self.assertIsNone(report.reference)
+        self.assertTrue(AuditLog.objects.filter(action='conversation_reported', resource_id=str(conv.pk)).exists())
+        self.assertFalse(ComplaintEvent.objects.filter(report=report).exists())
+        self.assertTrue(ComplaintEvent.objects.filter(pk=event.pk).exists())
+        self.assertTrue(ComplaintEvidence.objects.filter(pk=evidence.pk).exists())
+        self.assertTrue(ConversationBlock.objects.filter(pk=block.pk).exists())
