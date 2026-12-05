@@ -94,9 +94,7 @@ def provision_demo_accounts_from_env() -> list[str]:
             if user.is_staff != spec['is_staff']:
                 user.is_staff = spec['is_staff']
                 changed = True
-            if not user.is_active:
-                user.is_active = True
-                changed = True
+            # Existing administrative restrictions must survive automatic provisioning.
             if not user.has_usable_password():
                 user.set_password(password)
                 changed = True

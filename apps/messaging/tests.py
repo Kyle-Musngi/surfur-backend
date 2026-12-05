@@ -506,7 +506,7 @@ class UserToShelterMessagingTests(APITestCase):
         # Report conversation
         report_resp = self.client.post(
             f'/api/v1/messaging/user-conversations/{conv1_id}/report/',
-            {'reason': 'Spam', 'details': 'Test report'},
+            {'reason': 'Spam', 'details': 'Test report', 'accuracy_confirmed': True, 'client_id': 'bd5f909a-d21b-4bde-9443-779f4441d100'},
             format='json',
         )
         self.assertEqual(report_resp.status_code, 201)

@@ -193,21 +193,88 @@ class MessageReadState(models.Model):
 
 
 class ConversationReport(models.Model):
+    """The original Fix 24 report, extended in place into the complaint workflow."""
+    STATUSES = [(v, v.replace('_', ' ').title()) for v in (
+        'submitted', 'pending_review', 'under_investigation', 'awaiting_information',
+        'resolved', 'dismissed', 'withdrawn')]
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
-    conversation = models.ForeignKey(
-        Conversation,
-        on_delete=models.CASCADE,
-        related_name='reports',
-    )
-    reporter = models.ForeignKey(
-        settings.AUTH_USER_MODEL,
-        on_delete=models.CASCADE,
-        related_name='reported_conversations',
-    )
+    reference = models.CharField(max_length=40, unique=True, null=True, blank=True)
+    conversation = models.ForeignKey(Conversation, on_delete=models.SET_NULL, null=True, blank=True, related_name='reports')
+    reporter = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, related_name='reported_conversations')
+    shelter = models.ForeignKey(Shelter, on_delete=models.SET_NULL, null=True, related_name='complaints')
+    reported_user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name='complaints_against')
+    target = models.CharField(max_length=12, choices=[('shelter', 'Shelter'), ('user', 'User')], default='shelter')
     reason = models.CharField(max_length=120)
     details = models.TextField(blank=True)
+    source = models.CharField(max_length=32, default='chat')
+    incident_date = models.DateField(null=True, blank=True)
+    related_pet = models.ForeignKey(Pet, on_delete=models.SET_NULL, null=True, blank=True, related_name='complaints')
+    related_inquiry = models.ForeignKey('adoptions.AdoptionInquiry', on_delete=models.SET_NULL, null=True, blank=True, related_name='complaints')
+    status = models.CharField(max_length=30, choices=STATUSES, default='submitted', db_index=True)
+    priority = models.CharField(max_length=10, choices=[('normal', 'Normal'), ('high', 'High'), ('urgent', 'Urgent')], default='normal')
+    accuracy_confirmed = models.BooleanField(default=False)
+    historical = models.BooleanField(default=False)
+    legacy_audit_id = models.PositiveBigIntegerField(null=True, blank=True, unique=True)
+    client_id = models.UUIDField(null=True, blank=True)
+    fingerprint = models.CharField(max_length=64, blank=True, db_index=True)
+    withdrawn_at = models.DateTimeField(null=True, blank=True)
+    shared_summary = models.TextField(blank=True)
+    shared_at = models.DateTimeField(null=True, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
 
     class Meta:
         db_table = 'messaging_conversation_reports'
         ordering = ['-created_at']
+        constraints = [models.UniqueConstraint(fields=['reporter', 'client_id'], name='complaint_client_submission')]
+
+    def save(self, *args, **kwargs):
+        if not self.reference:
+            self.reference = 'SR-' + self.id.hex.upper()
+        super().save(*args, **kwargs)
+
+
+class ComplaintEvent(models.Model):
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    report = models.ForeignKey(ConversationReport, on_delete=models.PROTECT, related_name='events')
+    actor = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True)
+    client_id = models.UUIDField(null=True, blank=True)
+    fingerprint = models.CharField(max_length=64, blank=True)
+    action = models.CharField(max_length=40)
+    text = models.TextField(blank=True)
+    visibility = models.CharField(max_length=12, choices=[('reporter', 'Reporter'), ('subject', 'Subject'), ('admin', 'Administrator')])
+    status = models.CharField(max_length=30, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ['created_at', 'id']
+        constraints = [models.UniqueConstraint(fields=['report', 'actor', 'client_id'], name='complaint_action_submission')]
+
+
+def complaint_evidence_path(instance, filename):
+    return f'complaints/{instance.report_id}/{uuid.uuid4().hex}{os.path.splitext(filename)[1].lower()}'
+
+
+class ComplaintEvidence(models.Model):
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    report = models.ForeignKey(ConversationReport, on_delete=models.PROTECT, related_name='evidence')
+    event = models.ForeignKey(ComplaintEvent, on_delete=models.PROTECT, null=True, blank=True, related_name='evidence')
+    file = models.FileField(upload_to=complaint_evidence_path, storage=get_private_messaging_storage, blank=True)
+    original_file = models.FileField(upload_to=complaint_evidence_path, storage=get_private_messaging_storage, blank=True)
+    original_sha256 = models.CharField(max_length=64, blank=True)
+    original_filename = models.CharField(max_length=255, blank=True)
+    mime_type = models.CharField(max_length=100, blank=True)
+    file_size = models.PositiveIntegerField(default=0)
+    message_snapshot = models.JSONField(default=dict, blank=True)
+    original_message_id = models.UUIDField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+
+class ConversationBlock(models.Model):
+    conversation = models.ForeignKey(Conversation, on_delete=models.CASCADE, related_name='blocks')
+    side = models.CharField(max_length=12, choices=[('adopter', 'Adopter'), ('shelter', 'Shelter')])
+    initiated_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        constraints = [models.UniqueConstraint(fields=['conversation', 'side'], name='conversation_independent_block')]

@@ -714,6 +714,10 @@ class UserConversationMessagesView(APIView):
         user = request.user
         conv = _get_authorized_user_conversation(user, pk)
         Conversation.objects.select_for_update().get(pk=conv.pk)
+        if conv.blocks.exists():
+            return Response({'detail': 'Ordinary messaging is blocked. Existing history and essential adoption updates remain available.'}, status=403)
+        if not conv.participant_user.is_active:
+            return Response({'detail': 'This participant is unavailable for messaging.'}, status=403)
 
         if user.role == 'adopter' and not _is_shelter_messageable(conv.shelter):
             return Response(
@@ -923,31 +927,9 @@ class UserConversationReportView(APIView):
     permission_classes = [IsAdopterOrShelterAdmin]
 
     def post(self, request, pk):
-        conv = _get_authorized_user_conversation(request.user, pk)
-        reason = str(request.data.get('reason', '') or '').strip()[:120]
-        details = str(request.data.get('details', '') or '').strip()[:1000]
-        if not reason:
-            return Response({'detail': 'A report reason is required.'}, status=status.HTTP_400_BAD_REQUEST)
-        recent_cutoff = timezone.now() - timedelta(minutes=10)
-        if ConversationReport.objects.filter(reporter=request.user, conversation=conv, created_at__gte=recent_cutoff).exists():
-            return Response(
-                {'detail': 'You have already reported this conversation recently.'},
-                status=status.HTTP_429_TOO_MANY_REQUESTS,
-            )
-        report = ConversationReport.objects.create(
-            conversation=conv,
-            reporter=request.user,
-            reason=reason,
-            details=details,
-        )
-        log_audit_event(
-            request,
-            'conversation_reported',
-            'Conversation',
-            conv.id,
-            {'reason': reason, 'report_id': str(report.id)},
-        )
-        return Response({'status': 'reported', 'report_id': str(report.id)}, status=status.HTTP_201_CREATED)
+        from .complaints import submit, serialize_report
+        report, created = submit(request, pk)
+        return Response({**serialize_report(report, request.user, True), 'report_id': str(report.pk)}, status=201 if created else 200)
 
 
 class UserUnreadCountView(APIView):
